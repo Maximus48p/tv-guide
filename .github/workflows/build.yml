@@ -1,0 +1,54 @@
+# Nightly: test, rebuild the playlist and guide, publish to GitHub Pages.
+name: build
+on:
+  schedule:
+    - cron: "17 4 * * *"   # 04:17 UTC every day; programme data goes stale within days
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read           # each job widens only what it needs
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: pip install pytest==8.3.3 && python -m pytest -q
+      - name: Build site
+        # Fails (and leaves yesterday's site online) if a source breaks or coverage collapses.
+        run: python -I tvguide.py --out site --base-url "https://maximus48p.github.io/tv-guide"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+  keepalive:
+    # GitHub switches off scheduled workflows in a repo with no activity for 60 days, and the nightly
+    # deploy doesn't count. Re-enabling the workflow through the API resets that clock.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/build.yml/enable"
