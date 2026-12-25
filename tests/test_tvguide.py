@@ -202,3 +202,45 @@ def test_ampersand_fixer_keeps_an_entity_split_across_pieces_intact():
     fixer.CHUNK = 5   # forces a cut in the middle of "&amp;"
     out = io.BufferedReader(fixer).read()
     assert out == b"<t>a &amp; b &amp; c</t>"
+
+
+def test_build_skips_and_reports_a_country_whose_guide_is_unreadable(monkeypatch, tmp_path):
+    # iptv-epg.org shipped epg-by.xml.gz on 2026-12-25 with raw <br> tags inside <desc>.
+    playlist = """#EXTM3U
+#EXTINF:-1 tvg-id="Good.us@SD" group-title="Sports",Good
+https://example.com/good.m3u8
+#EXTINF:-1 tvg-id="Bad.by@SD" group-title="Sports",Bad
+https://example.com/bad.m3u8
+"""
+    good = """<tv><channel id="Good.us"><display-name>Good</display-name></channel>
+<programme start="20261114113000 +0000" stop="20261114130000 +0000" channel="Good.us"><title>Live</title></programme></tv>"""
+    bad = """<tv><channel id="Bad.by"><display-name>Bad</display-name></channel>
+<programme start="20261114113000 +0000" stop="20261114130000 +0000" channel="Bad.by"><desc>one<br> two</desc></programme></tv>"""
+
+    def fake_fetch(url, timeout=120):
+        if url == tvguide.PLAYLIST_URL:
+            return playlist.encode()
+        if url == tvguide.GUIDE_URL.format(country="us"):
+            return gzip.compress(good.encode())
+        if url == tvguide.GUIDE_URL.format(country="by"):
+            return gzip.compress(bad.encode())
+        return None
+
+    monkeypatch.setattr(tvguide, "fetch", fake_fetch)
+    monkeypatch.setattr(tvguide, "MIN_CHANNELS_WITH_GUIDE", 1)
+    stats = tvguide.build(str(tmp_path), "https://h/tv-guide", now=NOW)
+    assert stats["guide_channels"] == 1
+    assert list(stats["countries_with_unreadable_guide"]) == ["by"]
+    assert "mismatched tag" in stats["countries_with_unreadable_guide"]["by"]
+    assert (tmp_path / "guide.xml").read_bytes().count(b"<programme") == 1
+
+
+def test_build_still_refuses_when_unreadable_guides_leave_too_few_channels(monkeypatch, tmp_path):
+    playlist = '#EXTM3U\n#EXTINF:-1 tvg-id="Bad.by@SD",Bad\nhttps://example.com/b.m3u8\n'
+    monkeypatch.setattr(tvguide, "fetch", lambda url, timeout=120:
+                        playlist.encode() if url == tvguide.PLAYLIST_URL
+                        else gzip.compress(b"<tv><x></tv>"))
+    import pytest
+    with pytest.raises(SystemExit):
+        tvguide.build(str(tmp_path), "https://h/tv-guide", now=NOW)
+    assert not (tmp_path / "guide.xml").exists()

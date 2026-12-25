@@ -273,8 +273,8 @@ def fetch(url, timeout=120):
 def build(out_dir, base_url, now=None):
     """Download everything, write the site, and return the coverage figures.
 
-    Any failure other than a missing country file stops the build, so a partial guide never
-    replaces a complete one."""
+    A missing or unreadable country file is skipped and listed in stats.json; any other failure,
+    or too few channels with programmes, stops the build so a broken guide never goes online."""
     now = now or datetime.now(timezone.utc)
     data = fetch(PLAYLIST_URL)
     if data is None:
@@ -282,7 +282,7 @@ def build(out_dir, base_url, now=None):
     playlist = data.decode("utf-8-sig")
     wanted = {base_id(i).lower() for i in playlist_ids(playlist)}
 
-    results, missing = [], []
+    results, missing, unreadable = [], [], {}
     for country in playlist_countries(playlist):
         raw = fetch(GUIDE_URL.format(country=country))
         if raw is None:
@@ -291,7 +291,10 @@ def build(out_dir, base_url, now=None):
         try:
             results.append(filter_guide(io.BytesIO(raw), wanted, now))
         except (OSError, EOFError, ET.ParseError, ValueError) as err:
-            raise SystemExit("guide for %s is unreadable: %s" % (country, err))
+            # One country's broken file must not stop the whole guide; check_publishable
+            # still refuses a guide that is too thin, and stats.json names what was skipped.
+            print("skipping %s: guide is unreadable: %s" % (country, err), file=sys.stderr)
+            unreadable[country] = str(err)
 
     channels, programmes = merge(results)
     with_programmes = {(p.get("channel") or "").lower() for p in programmes}
@@ -318,6 +321,7 @@ def build(out_dir, base_url, now=None):
         "guide_channels": len(channels),
         "programmes": len(programmes),
         "countries_without_guide_file": missing,
+        "countries_with_unreadable_guide": unreadable,
     }
     with open(os.path.join(out_dir, "stats.json"), "w") as f:
         json.dump(stats, f, indent=2)
