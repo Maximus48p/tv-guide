@@ -173,3 +173,32 @@ def test_fetch_returns_none_on_404_and_retries_then_raises_on_5xx(monkeypatch):
     with pytest.raises(RuntimeError):
         tvguide.fetch("https://h/flaky")
     assert len([c for c in calls if "flaky" in c]) == tvguide.FETCH_ATTEMPTS
+
+
+def test_filter_guide_repairs_bare_ampersands_but_keeps_real_entities():
+    # iptv-epg.org shipped epg-ae.xml.gz on 2026-12-25 with "Harry & Meghan" unescaped.
+    xml = """<tv>
+<channel id="a.us"><display-name>A &amp; B</display-name></channel>
+<programme start="20261114113000 +0000" stop="20261114130000 +0000" channel="a.us"><title>Harry & Meghan</title><desc>R&B &#38; soul &#x26; more &lt;3 & co</desc></programme>
+</tv>"""
+    channels, programmes = tvguide.filter_guide(_guide(xml), {"a.us"}, NOW)
+    assert channels["a.us"].findtext("display-name") == "A & B"
+    assert programmes[0].findtext("title") == "Harry & Meghan"
+    assert programmes[0].findtext("desc") == "R&B & soul & more <3 & co"
+
+
+def test_filter_guide_still_refuses_other_broken_xml():
+    xml = "<tv><programme channel=\"a.us\"><title>unclosed</programme></tv>"
+    try:
+        tvguide.filter_guide(_guide(xml), {"a.us"}, NOW)
+    except ET.ParseError:
+        return
+    raise AssertionError("broken XML was accepted")
+
+
+def test_ampersand_fixer_keeps_an_entity_split_across_pieces_intact():
+    raw = io.BufferedReader(io.BytesIO(b"<t>a &amp; b & c</t>"))
+    fixer = tvguide.AmpersandFixer(raw)
+    fixer.CHUNK = 5   # forces a cut in the middle of "&amp;"
+    out = io.BufferedReader(fixer).read()
+    assert out == b"<t>a &amp; b &amp; c</t>"

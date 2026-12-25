@@ -102,6 +102,49 @@ class CappedReader(io.RawIOBase):
         return len(data)
 
 
+# A "&" that does not start an entity, e.g. "Harry & Meghan". XML forbids it, but iptv-epg.org
+# has shipped files with it (epg-ae, 2026-12-25). This works around their mistake, fixed while
+# streaming; every other XML error still stops the build.
+BARE_AMPERSAND = re.compile(rb"&(?!(?:[A-Za-z][A-Za-z0-9._-]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)")
+
+
+class AmpersandFixer(io.RawIOBase):
+    """A file wrapper that escapes bare ampersands (see BARE_AMPERSAND) as it reads."""
+
+    CHUNK = 1 << 20     # a guide written as one long line is still read in bounded pieces
+    LONGEST_ENTITY = 32
+
+    def __init__(self, raw):
+        self.raw, self.pending, self.carry = raw, b"", b""
+
+    def readable(self):
+        return True
+
+    def _next_piece(self):
+        piece = self.carry + self.raw.readline(self.CHUNK)
+        self.carry = b""
+        if piece and not piece.endswith(b"\n"):
+            amp = piece.rfind(b"&", -self.LONGEST_ENTITY)
+            if amp >= 0 and b";" not in piece[amp:]:
+                more = self.raw.peek(1)[:1] if hasattr(self.raw, "peek") else b""
+                if more:   # the entity may continue in the next piece: keep it together
+                    piece, self.carry = piece[:amp], piece[amp:]
+        return piece
+
+    def readinto(self, buf):
+        while not self.pending:
+            piece = self._next_piece()
+            if not piece:
+                if not self.carry:
+                    return 0
+                continue
+            self.pending = BARE_AMPERSAND.sub(b"&amp;", piece)
+        n = min(len(buf), len(self.pending))
+        buf[:n] = self.pending[:n]
+        self.pending = self.pending[n:]
+        return n
+
+
 def filter_guide(stream, wanted, now):
     """Read one gzipped XMLTV file and keep only the wanted channels and their programmes.
 
@@ -111,7 +154,8 @@ def filter_guide(stream, wanted, now):
     channels, programmes = {}, []
     root, seen = None, 0
     with gzip.open(stream) as unzipped:
-        source = io.BufferedReader(CappedReader(unzipped, MAX_DECOMPRESSED))
+        capped = io.BufferedReader(CappedReader(unzipped, MAX_DECOMPRESSED))
+        source = io.BufferedReader(AmpersandFixer(capped))
         for event, elem in ET.iterparse(source, events=("start", "end")):
             if event == "start":
                 if root is None:
