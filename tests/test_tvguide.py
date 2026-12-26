@@ -244,3 +244,44 @@ def test_build_still_refuses_when_unreadable_guides_leave_too_few_channels(monke
     with pytest.raises(SystemExit):
         tvguide.build(str(tmp_path), "https://h/tv-guide", now=NOW)
     assert not (tmp_path / "guide.xml").exists()
+
+
+def test_build_skips_a_country_whose_guide_is_over_the_size_limit(monkeypatch, tmp_path):
+    # iptv-epg.org's epg-us.xml.gz grew from 72 MB to 365 MB on 2026-12-26.
+    playlist = """#EXTM3U
+#EXTINF:-1 tvg-id="Good.de@SD",Good
+https://example.com/good.m3u8
+#EXTINF:-1 tvg-id="Huge.us@SD",Huge
+https://example.com/huge.m3u8
+"""
+    good = """<tv><channel id="Good.de"><display-name>Good</display-name></channel>
+<programme start="20261114113000 +0000" stop="20261114130000 +0000" channel="Good.de"><title>Live</title></programme></tv>"""
+
+    def fake_fetch(url, timeout=120):
+        if url == tvguide.PLAYLIST_URL:
+            return playlist.encode()
+        if url == tvguide.GUIDE_URL.format(country="us"):
+            raise tvguide.TooLarge("%s is larger than %d bytes" % (url, tvguide.MAX_DOWNLOAD))
+        return gzip.compress(good.encode())
+
+    monkeypatch.setattr(tvguide, "fetch", fake_fetch)
+    monkeypatch.setattr(tvguide, "MIN_CHANNELS_WITH_GUIDE", 1)
+    stats = tvguide.build(str(tmp_path), "https://h/tv-guide", now=NOW)
+    assert list(stats["countries_with_unreadable_guide"]) == ["us"]
+    assert "larger than" in stats["countries_with_unreadable_guide"]["us"]
+    assert stats["guide_channels"] == 1
+
+
+def test_fetch_raises_too_large_for_an_oversized_download(monkeypatch):
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(tvguide, "MAX_DOWNLOAD", 4)
+    monkeypatch.setattr(tvguide.urllib.request, "urlopen", lambda req, timeout: Resp(b"123456"))
+    import pytest
+    with pytest.raises(tvguide.TooLarge):
+        tvguide.fetch("https://h/big")

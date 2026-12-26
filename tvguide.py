@@ -30,7 +30,7 @@ KEEP_AFTER = timedelta(days=3)     # and up to three days ahead: enough for a TV
 COUNTRY_ALIASES = {"uk": "gb"}     # iptv-org writes .uk, iptv-epg.org names the file epg-gb
 USER_AGENT = "tv-guide-builder/1.0 (+https://github.com/Maximus48p/tv-guide)"
 FETCH_ATTEMPTS = 3
-MAX_DOWNLOAD = 250 * 1024 * 1024        # one compressed file; the largest is far below this
+MAX_DOWNLOAD = 250 * 1024 * 1024        # one compressed file; a bigger one is skipped (epg-us: 365 MB, 2026-12-26)
 MAX_DECOMPRESSED = 4 * 1024 * 1024 * 1024
 MIN_CHANNELS_WITH_GUIDE = 100           # fewer than this means a source broke: keep yesterday's site
 CLEAR_EVERY = 5000                      # iterparse: drop parsed-and-discarded elements this often
@@ -248,6 +248,10 @@ def check_publishable(total, with_programmes):
                          % (with_programmes, MIN_CHANNELS_WITH_GUIDE))
 
 
+class TooLarge(RuntimeError):
+    """A download went over MAX_DOWNLOAD."""
+
+
 def fetch(url, timeout=120):
     """GET a URL. Returns None on 404 (normal: not every country has a guide file); retries
     server errors, timeouts and cut-off downloads, then raises RuntimeError."""
@@ -258,7 +262,7 @@ def fetch(url, timeout=120):
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = resp.read(MAX_DOWNLOAD + 1)
                 if len(data) > MAX_DOWNLOAD:
-                    raise RuntimeError("%s is larger than %d bytes" % (url, MAX_DOWNLOAD))
+                    raise TooLarge("%s is larger than %d bytes" % (url, MAX_DOWNLOAD))
                 return data
         except urllib.error.HTTPError as err:
             if err.code == 404:
@@ -273,7 +277,7 @@ def fetch(url, timeout=120):
 def build(out_dir, base_url, now=None):
     """Download everything, write the site, and return the coverage figures.
 
-    A missing or unreadable country file is skipped and listed in stats.json; any other failure,
+    A missing, oversized or unreadable country file is skipped and listed in stats.json; any other failure,
     or too few channels with programmes, stops the build so a broken guide never goes online."""
     now = now or datetime.now(timezone.utc)
     data = fetch(PLAYLIST_URL)
@@ -284,7 +288,12 @@ def build(out_dir, base_url, now=None):
 
     results, missing, unreadable = [], [], {}
     for country in playlist_countries(playlist):
-        raw = fetch(GUIDE_URL.format(country=country))
+        try:
+            raw = fetch(GUIDE_URL.format(country=country))
+        except TooLarge as err:
+            print("skipping %s: %s" % (country, err), file=sys.stderr)
+            unreadable[country] = str(err)
+            continue
         if raw is None:
             missing.append(country)
             continue
